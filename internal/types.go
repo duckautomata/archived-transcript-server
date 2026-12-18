@@ -2,8 +2,7 @@ package internal
 
 import (
 	"database/sql"
-	"regexp"
-	"sync"
+	"time"
 )
 
 type Config struct {
@@ -19,35 +18,51 @@ type DatabaseConfig struct {
 	Synchronous   string `yaml:"synchronous"`
 	CacheSizeKB   int    `yaml:"cache_size_kb"`
 	TempStore     string `yaml:"temp_store"`
-	MmapSizeBytes int64  `yaml:"mmap_size_bytes"`
+	MmapSizeBytes *int64 `yaml:"mmap_size_bytes"` // nil means the default; 0 turns mmap off
+	MaxOpenConns  int    `yaml:"max_open_conns"`
 }
+
+// QueryTimeout is the longest a single request may spend in the database.
+// Searches for very common words can scan millions of lines; past this point
+// the query is interrupted and the client gets a 503.
+const QueryTimeout = 60 * time.Second
+
+// MaxUploadBytes caps a transcript upload, measured after decompression.
+const MaxUploadBytes = 100 << 20 // 100 MiB
 
 // App holds application-wide dependencies
 type App struct {
-	db        *sql.DB
-	config    Config
-	Version   string
-	BuildTime string
-	// We still need a regex cache for counting matches *within* a line
-	regexCache   map[string]*regexp.Regexp
-	regexCacheMu sync.Mutex
+	db           *sql.DB
+	config       Config
+	Version      string
+	BuildTime    string
+	queryTimeout time.Duration
+	// maxUploadBytes is MaxUploadBytes; a field so tests can lower it.
+	maxUploadBytes int64
 }
 
 func NewApp(db *sql.DB, config Config, version, buildTime string) *App {
 	return &App{
-		db:           db,
-		config:       config,
-		Version:      version,
-		BuildTime:    buildTime,
-		regexCache:   make(map[string]*regexp.Regexp),
-		regexCacheMu: sync.Mutex{},
+		db:             db,
+		config:         config,
+		Version:        version,
+		BuildTime:      buildTime,
+		queryTimeout:   QueryTimeout,
+		maxUploadBytes: MaxUploadBytes,
 	}
 }
+
+// MembersStreamType marks transcripts that are only visible with a valid membership key.
+const MembersStreamType = "Members"
+
+// streamTypes are the stream types an upload may use. They match the types the
+// data uploader and the client know about.
+var streamTypes = []string{"Video", "Stream", MembersStreamType, "Twitch", "TwitchVod", "External"}
 
 // TranscriptInput is the structure for the POST /transcript request.
 type TranscriptInput struct {
 	Streamer      string `json:"streamer"`
-	Date          string `json:"date"` // YYYYMMDD
+	Date          string `json:"date"` // YYYY-MM-DD
 	StreamType    string `json:"streamType"`
 	StreamTitle   string `json:"streamTitle"`
 	ID            string `json:"id"`
@@ -129,4 +144,9 @@ type QueryData struct {
 
 type ContextKey string
 
-const AuthorizedChannelKey ContextKey = "authorizedChannel"
+const (
+	// AuthorizedChannelKey holds the channel (string) a valid membership key unlocks.
+	AuthorizedChannelKey ContextKey = "authorizedChannel"
+	// authorizedKeyExpiryKey holds when that membership key expires (time.Time).
+	authorizedKeyExpiryKey ContextKey = "authorizedKeyExpiry"
+)

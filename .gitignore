@@ -16,6 +16,7 @@
 !scripts/*
 
 !config-example.yaml
+!grafana/*.json
 !Dockerfile
 !docker-compose.yml
 

@@ -3,20 +3,30 @@
 # By default, it will grab config.yaml
 ####################################################################
 
-# credential used to restrict who can upload transcripts
+# Required. Credential used to restrict who can upload transcripts and manage membership keys.
+# The server will not start without it.
 # Use command to generate creds
 # openssl rand -base64 32
 api_key: ""
 
-# Database configuration used to tune performance
+# Database configuration used to tune performance. Every setting is optional:
+# leaving one out uses the value shown here. Each applies to every connection in the pool.
 # See https://www.sqlite.org/pragma.html for more information
 database:
   journal_mode: "WAL"
   busy_timeout_ms: 5000
   synchronous: "NORMAL"
-  cache_size_kb: 200000 # 200MB
-  temp_store: "MEMORY"
-  mmap_size_bytes: 500000000 # 500MB
+  # In KiB (not bytes), per connection. With the whole file memory-mapped, searches barely use
+  # the page cache; this mostly sets how much a sort may hold in memory before spilling to a temp file.
+  cache_size_kb: 64000 # 64MiB
+  # FILE lets large sorts spill to a temp file and is faster than MEMORY when several searches
+  # run at once. MEMORY keeps every sort in memory with no limit.
+  temp_store: "FILE"
+  # Bytes of the database file to memory-map. Keep it above the file's size: SQLite only maps
+  # what exists, so a larger value costs nothing. 0 turns mmap off. SQLite caps it at 64GiB.
+  mmap_size_bytes: 21474836480 # 20GiB
+  # Most connections used at once. Searches are CPU-bound, so set it to about the number of CPU cores.
+  max_open_conns: 8
 
 # List of channels that will have membership transcripts available. Channel names must exactly match the Channel name that was used to upload the transcript / is in the database.
 # Each channel will have its own API key that is auto generated, auto expire after key_ttl_days, and have a url to manually generate a new one.

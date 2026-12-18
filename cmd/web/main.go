@@ -38,16 +38,16 @@ func main() {
 	slog.Info("========== SERVER START ==========")
 	slog.Info("server starting up", "version", Version, "build_time", BuildTime)
 
-	// --- Database Setup ---
-	// Use WAL mode for high read concurrency, mmap for faster reads, and synchronous=NORMAL for speed.
-	dbPath := filepath.Join("tmp", "transcripts.db")
-
+	// Refuses to start without an API key, since uploads and membership key
+	// management would otherwise be open to anyone.
 	config, err := internal.GetConfig()
 	if err != nil {
 		slog.Error("unable to read in config", "func", "main", "err", err)
 		os.Exit(1)
 	}
 
+	// --- Database Setup ---
+	dbPath := filepath.Join("tmp", "transcripts.db")
 	db, err := internal.InitDB(dbPath, config.Database)
 	if err != nil {
 		slog.Error("unable to initialize database", "func", "main", "path", dbPath, "err", err)
@@ -61,10 +61,14 @@ func main() {
 	err = db.QueryRowContext(ctx, "SELECT REGEXP('a', 'abc')").Scan(&works)
 	if err != nil {
 		slog.Error("Failed to verify REGEXP function on initial connection", "func", "main", "err", err)
-		// We can choose to exit or continue, but if regex fails, search will break.
+		// Whole-word search depends on it, so don't start without it.
 		os.Exit(1)
 	}
 	slog.Info("Database opened and REGEXP function verified.", "func", "main", "path", dbPath)
+
+	if err := internal.RegisterDBMetrics(db, dbPath); err != nil {
+		slog.Warn("failed to register database metrics", "func", "main", "err", err)
+	}
 
 	// App Setup
 	app := internal.NewApp(db, config, Version, BuildTime)
@@ -75,17 +79,15 @@ func main() {
 	}
 
 	// --- Server Setup ---
-	mux := http.NewServeMux()
-	app.InitServerEndpoints(mux)
-	corsHandler := internal.CorsMiddleware(mux)
-
 	server := &http.Server{
 		Addr:              ":8080",
-		Handler:           corsHandler,
+		Handler:           app.Routes(),
 		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       2 * time.Minute,
+		// Matches the uploader's 30s request timeout.
+		ReadTimeout: 30 * time.Second,
+		// Must outlast the query timeout, or slow searches lose their 503 response.
+		WriteTimeout: internal.QueryTimeout + 15*time.Second,
+		IdleTimeout:  2 * time.Minute,
 	}
 
 	// --- Signal handling / graceful shutdown ---
