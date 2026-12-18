@@ -3,16 +3,28 @@ package internal
 import (
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
+
+// Routes returns the server's full handler: every endpoint, wrapped in CORS and metrics.
+func (a *App) Routes() http.Handler {
+	mux := http.NewServeMux()
+	a.InitServerEndpoints(mux)
+	return MetricsMiddleware(CorsMiddleware(mux))
+}
 
 // Initializes all server endpoints and any protected middleware
 func (a *App) InitServerEndpoints(mux *http.ServeMux) {
@@ -25,22 +37,30 @@ func (a *App) InitServerEndpoints(mux *http.ServeMux) {
 
 	// Public routes
 	mux.HandleFunc("GET /status", a.getStatusHandler)
-	mux.HandleFunc("GET /info", a.handleGetInfo)
-	mux.HandleFunc("GET /statuscheck", a.handleStatusCheck)
+	handleQuery(mux, "GET /info", a.handleGetInfo)
+	handleQuery(mux, "GET /statuscheck", a.handleStatusCheck)
 	mux.HandleFunc("GET /healthcheck", a.handleHealthCheck)
 	mux.Handle("/metrics", promhttp.Handler())
 
 	// Membership protected public routes (only the members transcript is protected)
-	mux.HandleFunc("GET /stream/{id}", a.membershipMiddleware(a.handleGetStreamMetadata))
-	mux.HandleFunc("GET /transcript/{id}", a.membershipMiddleware(a.handleGetTranscript))
-	mux.HandleFunc("GET /transcripts", a.membershipMiddleware(a.handleSearchTranscripts))
-	mux.HandleFunc("GET /graph/{id}", a.membershipMiddleware(a.handleGetGraphByID))
-	mux.HandleFunc("GET /graph", a.membershipMiddleware(a.handleGetGraphAll))
+	handleQuery(mux, "GET /stream/{id}", a.membershipMiddleware(a.handleGetStreamMetadata))
+	handleQuery(mux, "GET /transcript/{id}", a.membershipMiddleware(a.handleGetTranscript))
+	handleQuery(mux, "GET /transcripts", a.membershipMiddleware(a.handleSearchTranscripts))
+	handleQuery(mux, "GET /graph/{id}", a.membershipMiddleware(a.handleGetGraphByID))
+	handleQuery(mux, "GET /graph", a.membershipMiddleware(a.handleGetGraphAll))
 	mux.HandleFunc("GET /membership/verify", a.membershipMiddleware(a.handleVerifyMembershipKey))
 }
 
-// Checks if the membership key is valid. If valid, injects the authorized channel into the request context
-// Continues if key is valid or invalid.
+// handleQuery registers a route whose database work is bounded by the query
+// timeout. Its timeout counter starts at zero so Prometheus sees the series
+// before the first timeout; otherwise increase() and rate() miss that first one.
+func handleQuery(mux *http.ServeMux, pattern string, handler http.HandlerFunc) {
+	queryTimeouts.WithLabelValues(pattern)
+	mux.HandleFunc(pattern, handler)
+}
+
+// Checks if the membership key is valid. If valid, injects the authorized channel
+// (and the key's expiry) into the request context. Continues if the key is valid or invalid.
 //
 //	r.Context().Value(AuthorizedChannelKey) -> channel string, ok bool
 func (a *App) membershipMiddleware(next http.HandlerFunc) http.HandlerFunc {
@@ -52,9 +72,10 @@ func (a *App) membershipMiddleware(next http.HandlerFunc) http.HandlerFunc {
 		}
 
 		ctx := r.Context()
-		channel, err := a.VerifyMembershipKey(ctx, key)
+		channel, expiresAt, err := a.VerifyMembershipKey(ctx, key)
 		if err != nil {
-			slog.Error("failed to verify membership key", "key", key, "err", err)
+			// Never log the key itself: it is a credential.
+			slog.Error("failed to verify membership key", "err", err)
 			next(w, r)
 			return
 		}
@@ -65,49 +86,59 @@ func (a *App) membershipMiddleware(next http.HandlerFunc) http.HandlerFunc {
 
 		// Valid Key -> Inject AuthorizedChannel
 		ctx = context.WithValue(ctx, AuthorizedChannelKey, channel)
+		ctx = context.WithValue(ctx, authorizedKeyExpiryKey, expiresAt)
 		next(w, r.WithContext(ctx))
 	}
 }
 
-// Checks if the API key is valid. If invalid, returns 401.
+// Checks the API key and returns 401 if it is missing or wrong. An empty
+// configured key rejects everything; config validation refuses to start with one.
 func (a *App) apiKeyMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if a.config.APIKey == "" {
-			next(w, r)
-			return
-		}
-		key := r.Header.Get("X-API-Key")
-		if key != a.config.APIKey {
-			http.Error(w, "Forbidden", http.StatusUnauthorized)
+		// Compare fixed-length hashes in constant time so neither the key's
+		// contents nor its length leak through response timing.
+		want := sha256.Sum256([]byte(a.config.APIKey))
+		got := sha256.Sum256([]byte(r.Header.Get("X-API-Key")))
+		if a.config.APIKey == "" || subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
+			writeError(w, http.StatusUnauthorized, "Unauthorized")
 			return
 		}
 		next(w, r)
 	}
 }
 
-// Check for gzip/zstd content encoding and wrap body if present
+// Decompresses gzip/zstd bodies and limits the body to a.maxUploadBytes, both
+// before and after decompression, so a small compressed upload can't expand
+// into gigabytes of memory.
 func (a *App) decompressionMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		encoding := r.Header.Get("Content-Encoding")
-		switch encoding {
+		limit := a.maxUploadBytes
+		body := http.MaxBytesReader(w, r.Body, limit)
+		switch encoding := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding"))); encoding {
+		case "", "identity":
+			r.Body = body
 		case "gzip":
-			reader, err := gzip.NewReader(r.Body)
+			reader, err := gzip.NewReader(body)
 			if err != nil {
-				Http400Errors.Inc()
 				writeError(w, http.StatusBadRequest, "Invalid gzip body")
 				return
 			}
 			defer reader.Close()
-			r.Body = reader
+			r.Body = http.MaxBytesReader(w, reader, limit)
 		case "zstd":
-			reader, err := zstd.NewReader(r.Body)
+			reader, err := zstd.NewReader(body,
+				zstd.WithDecoderConcurrency(1),
+				zstd.WithDecoderMaxMemory(uint64(limit)),
+			)
 			if err != nil {
-				Http400Errors.Inc()
 				writeError(w, http.StatusBadRequest, "Invalid zstd body")
 				return
 			}
 			defer reader.Close()
-			r.Body = io.NopCloser(reader)
+			r.Body = http.MaxBytesReader(w, io.NopCloser(reader), limit)
+		default:
+			writeError(w, http.StatusUnsupportedMediaType, "Unsupported Content-Encoding. Use gzip or zstd.")
+			return
 		}
 		next(w, r)
 	}
@@ -117,272 +148,266 @@ func (a *App) decompressionMiddleware(next http.HandlerFunc) http.HandlerFunc {
 // Accepts any origin.
 func CorsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Set the allowed origin.
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-
-		// Set the allowed methods
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-
-		// Set the allowed headers
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-API-Key, X-Membership-Key, Authorization")
+		// Let browsers cache the preflight. Requests that send X-Membership-Key
+		// otherwise need an extra OPTIONS round trip almost every time.
+		// Browsers cap this (Chrome at 2 hours).
+		w.Header().Set("Access-Control-Max-Age", "86400")
 
-		// Handle preflight OPTIONS requests
-		// This is sent by the browser to check permissions *before*
-		// sending the actual request.
-		if r.Method == "OPTIONS" {
-			w.WriteHeader(http.StatusOK)
+		// Answer preflight requests, which browsers send before the real request.
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 
-		// Serve the next handler in the chain
 		next.ServeHTTP(w, r)
 	})
 }
 
+// queryContext bounds how long a request may spend in the database.
+func (a *App) queryContext(r *http.Request) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(r.Context(), a.queryTimeout)
+}
+
+// writeQueryError reports a failed database call: 503 if it hit the query
+// timeout, nothing if the client disconnected, otherwise 500.
+func writeQueryError(w http.ResponseWriter, r *http.Request, ctx context.Context, message string, err error, attrs ...any) {
+	switch {
+	case r.Context().Err() != nil:
+		// The client went away; there's no one to answer.
+		slog.Debug("client disconnected during query", append(attrs, "route", routeLabel(r))...)
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		queryTimeouts.WithLabelValues(routeLabel(r)).Inc()
+		slog.Warn("query timed out", append(attrs, "route", routeLabel(r))...)
+		writeError(w, http.StatusServiceUnavailable, "The query took too long. Try a more specific search.")
+	default:
+		slog.Error(message, append(attrs, "err", err)...)
+		writeError(w, http.StatusInternalServerError, message)
+	}
+}
+
+// checkSearchText enforces the search text length limit and writes a 400 when it's exceeded.
+func checkSearchText(w http.ResponseWriter, q QueryData) bool {
+	if len([]rune(q.SearchText)) > maxSearchTextLength {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("Search text must be at most %d characters", maxSearchTextLength))
+		return false
+	}
+	return true
+}
+
 // Adds the transcript to the database. Handles duplicate transcripts. Protected by API key.
 func (a *App) handlePostTranscript(w http.ResponseWriter, r *http.Request) {
-	startTime := time.Now()
-	ctx := r.Context()
 	var input TranscriptInput
 	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-		slog.Error("failed to decode post transcript body", "err", err)
-		Http400Errors.Inc()
+		// zstd rejects frames that declare a window larger than the limit before decoding anything.
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) || errors.Is(err, zstd.ErrWindowSizeExceeded) || errors.Is(err, zstd.ErrDecoderSizeExceeded) {
+			writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("Request body is larger than %d MiB", a.maxUploadBytes>>20))
+			return
+		}
+		slog.Warn("failed to decode post transcript body", "err", err)
 		writeError(w, http.StatusBadRequest, "Invalid request body")
 		return
 	}
 
-	if input.ID == "" || input.Streamer == "" || input.Date == "" {
-		Http400Errors.Inc()
-		writeError(w, http.StatusBadRequest, "Missing required fields: id, streamer, date")
+	if input.ID == "" || input.Streamer == "" || input.Date == "" || input.StreamType == "" {
+		writeError(w, http.StatusBadRequest, "Missing required fields: id, streamer, date, streamType")
 		return
 	}
 
 	if _, err := time.Parse("2006-01-02", input.Date); err != nil {
-		Http400Errors.Inc()
-		http.Error(w, "Invalid date format. Expected YYYY-MM-DD", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "Invalid date format. Expected YYYY-MM-DD")
 		return
 	}
 
-	// Insert into Database
-	if err := a.insertTranscript(ctx, &input); err != nil {
+	streamType, ok := canonicalStreamType(input.StreamType)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "Invalid streamType. Expected one of: "+strings.Join(streamTypes, ", "))
+		return
+	}
+	input.StreamType = streamType
+
+	if err := a.insertTranscript(r.Context(), &input); err != nil {
 		slog.Error("failed to insert transcript", "id", input.ID, "err", err)
-		Http500Errors.Inc()
 		writeError(w, http.StatusInternalServerError, "Failed to save transcript")
 		return
 	}
 
-	RequestsProcessingDuration.Observe(time.Since(startTime).Seconds())
-	PostTranscriptProcessingDuration.Observe(time.Since(startTime).Seconds())
-	TotalRequests.Inc()
-	PostTranscriptRequests.Inc()
-	w.WriteHeader(http.StatusCreated)
-	writeJSON(w, map[string]string{"status": "ok", "id": input.ID})
+	writeJSON(w, http.StatusCreated, map[string]string{"status": "ok", "id": input.ID})
 }
 
 // Returns a single transcript in json format. Membership is protected.
 func (a *App) handleGetTranscript(w http.ResponseWriter, r *http.Request) {
-	startTime := time.Now()
-	ctx := r.Context()
 	id := r.PathValue("id")
 	if id == "" {
 		writeError(w, http.StatusBadRequest, "Transcript ID is required")
-		Http400Errors.Inc()
 		return
 	}
 
-	transcript, noRows, err := a.retrieveTranscript(ctx, id)
+	ctx, cancel := a.queryContext(r)
+	defer cancel()
+	transcript, notFound, err := a.retrieveTranscript(ctx, id)
 	if err != nil {
-		if noRows {
-			Http400Errors.Inc()
+		if notFound {
 			writeError(w, http.StatusNotFound, err.Error())
 			return
 		}
-
-		slog.Error("failed to retrieve transcript", "id", id, "err", err)
-		Http500Errors.Inc()
-		writeError(w, http.StatusInternalServerError, "Failed to retrieve transcript")
+		writeQueryError(w, r, ctx, "Failed to retrieve transcript", err, "id", id)
 		return
 	}
 
-	RequestsProcessingDuration.Observe(time.Since(startTime).Seconds())
-	GetTranscriptProcessingDuration.Observe(time.Since(startTime).Seconds())
-	TotalRequests.Inc()
-	GetTranscriptRequests.Inc()
-	writeJSON(w, transcript)
+	writeJSON(w, http.StatusOK, transcript)
 }
 
 // Performs a filtered search across all transcripts. Membership is protected.
 func (a *App) handleSearchTranscripts(w http.ResponseWriter, r *http.Request) {
-	startTime := time.Now()
-	ctx := r.Context()
-
 	queryData := parseQueryData(r)
-	results, err := a.queryTranscripts(ctx, queryData)
-	if err != nil {
-		slog.Error("failed to query transcripts", "params", queryData, "err", err)
-		Http500Errors.Inc()
-		writeError(w, http.StatusInternalServerError, "Failed to search transcripts")
+	if !checkSearchText(w, queryData) {
 		return
 	}
 
-	RequestsProcessingDuration.Observe(time.Since(startTime).Seconds())
-	SearchTranscriptsProcessingDuration.Observe(time.Since(startTime).Seconds())
-	TotalRequests.Inc()
-	SearchTranscriptsRequests.Inc()
-	writeJSON(w, results)
+	ctx, cancel := a.queryContext(r)
+	defer cancel()
+	results, err := a.queryTranscripts(ctx, queryData)
+	if err != nil {
+		writeQueryError(w, r, ctx, "Failed to search transcripts", err, "params", queryData)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, results)
 }
 
 // Returns time-frequency data for one transcript based on the query parameters. Membership is protected.
 func (a *App) handleGetGraphByID(w http.ResponseWriter, r *http.Request) {
-	startTime := time.Now()
-	ctx := r.Context()
 	id := r.PathValue("id")
 	if id == "" {
-		Http400Errors.Inc()
 		writeError(w, http.StatusBadRequest, "Transcript ID is required")
 		return
 	}
 
 	queryData := parseQueryData(r)
+	// Text that is only punctuation is allowed and returns an empty graph, as the client expects.
 	if queryData.SearchText == "" {
-		Http400Errors.Inc()
 		writeError(w, http.StatusBadRequest, "Search text is required")
 		return
 	}
-
-	graphData, err := a.querySingleGraph(ctx, id, queryData)
-	if err != nil {
-		slog.Error("failed to query single graph", "id", id, "params", queryData, "err", err)
-		Http500Errors.Inc()
-		writeError(w, http.StatusInternalServerError, "Failed to get graph data")
+	if !checkSearchText(w, queryData) {
 		return
 	}
 
-	RequestsProcessingDuration.Observe(time.Since(startTime).Seconds())
-	GetGraphProcessingDuration.Observe(time.Since(startTime).Seconds())
-	TotalRequests.Inc()
-	GetGraphRequests.Inc()
-	writeJSON(w, graphData)
+	ctx, cancel := a.queryContext(r)
+	defer cancel()
+	graphData, err := a.querySingleGraph(ctx, id, queryData)
+	if err != nil {
+		writeQueryError(w, r, ctx, "Failed to get graph data", err, "id", id, "params", queryData)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, graphData)
 }
 
 // Returns date-frequency data across all filtered transcripts. Membership is protected.
 func (a *App) handleGetGraphAll(w http.ResponseWriter, r *http.Request) {
-	startTime := time.Now()
-	ctx := r.Context()
-
 	queryData := parseQueryData(r)
+	// Text that is only punctuation is allowed and returns an empty graph, as the client expects.
 	if queryData.SearchText == "" {
-		Http400Errors.Inc()
 		writeError(w, http.StatusBadRequest, "Search text is required")
 		return
 	}
-
-	graphData, err := a.queryAllGraphs(ctx, queryData)
-	if err != nil {
-		slog.Error("failed to query all graphs", "params", queryData, "err", err)
-		Http500Errors.Inc()
-		writeError(w, http.StatusInternalServerError, "Failed to get graph data")
+	if !checkSearchText(w, queryData) {
 		return
 	}
 
-	RequestsProcessingDuration.Observe(time.Since(startTime).Seconds())
-	GetAllGraphProcessingDuration.Observe(time.Since(startTime).Seconds())
-	TotalRequests.Inc()
-	GetAllGraphRequests.Inc()
-	writeJSON(w, graphData)
+	ctx, cancel := a.queryContext(r)
+	defer cancel()
+	graphData, err := a.queryAllGraphs(ctx, queryData)
+	if err != nil {
+		writeQueryError(w, r, ctx, "Failed to get graph data", err, "params", queryData)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, graphData)
 }
 
 // Returns the metadata for a single stream. Membership is protected.
 func (a *App) handleGetStreamMetadata(w http.ResponseWriter, r *http.Request) {
-	startTime := time.Now()
-	ctx := r.Context()
 	id := r.PathValue("id")
 	if id == "" {
-		Http400Errors.Inc()
 		writeError(w, http.StatusBadRequest, "Transcript ID is required")
 		return
 	}
 
-	streamData, noRows, err := a.retrieveStreamMetadata(ctx, id)
+	ctx, cancel := a.queryContext(r)
+	defer cancel()
+	streamData, notFound, err := a.retrieveStreamMetadata(ctx, id)
 	if err != nil {
-		if noRows {
-			Http400Errors.Inc()
+		if notFound {
 			writeError(w, http.StatusNotFound, err.Error())
 			return
 		}
-
-		slog.Error("failed to query stream metadata", "id", id, "err", err)
-		Http500Errors.Inc()
-		writeError(w, http.StatusInternalServerError, "Failed to get stream metadata")
+		writeQueryError(w, r, ctx, "Failed to get stream metadata", err, "id", id)
 		return
 	}
 
-	RequestsProcessingDuration.Observe(time.Since(startTime).Seconds())
-	GetStreamMetadataProcessingDuration.Observe(time.Since(startTime).Seconds())
-	TotalRequests.Inc()
-	GetStreamMetadataRequests.Inc()
-	writeJSON(w, streamData)
+	writeJSON(w, http.StatusOK, streamData)
 }
 
 // Returns a list of all streams. Open
 func (a *App) handleGetInfo(w http.ResponseWriter, r *http.Request) {
-	startTime := time.Now()
-	ctx := r.Context()
-
+	ctx, cancel := a.queryContext(r)
+	defer cancel()
 	results, err := a.retrieveAllStreams(ctx)
 	if err != nil {
-		slog.Error("failed to retrieve all streams", "err", err)
-		Http500Errors.Inc()
-		writeError(w, http.StatusInternalServerError, "Failed to retrieve streams")
+		writeQueryError(w, r, ctx, "Failed to retrieve streams", err)
 		return
 	}
 
-	RequestsProcessingDuration.Observe(time.Since(startTime).Seconds())
-	TotalRequests.Inc()
-	writeJSON(w, results)
+	writeJSON(w, http.StatusOK, results)
 }
 
-func (app *App) getStatusHandler(w http.ResponseWriter, r *http.Request) {
-	resp := map[string]any{
-		"version":   app.Version,
-		"buildTime": app.BuildTime,
-	}
-
-	writeJSON(w, resp)
+func (a *App) getStatusHandler(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version":   a.Version,
+		"buildTime": a.BuildTime,
+	})
 }
 
 // Returns the total number of transcripts. Open
 func (a *App) handleStatusCheck(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context() // Get the request's context
+	ctx, cancel := a.queryContext(r)
+	defer cancel()
+
 	var count int
-
-	// Use QueryRowContext to respect request timeouts/cancellations
-	err := a.db.QueryRowContext(ctx, "SELECT COUNT(id) FROM transcripts").Scan(&count)
-	if err != nil {
-		slog.Error("failed to get status count", "err", err)
-		writeError(w, http.StatusInternalServerError, "Failed to get status")
+	if err := a.db.QueryRowContext(ctx, "SELECT COUNT(id) FROM transcripts").Scan(&count); err != nil {
+		writeQueryError(w, r, ctx, "Failed to get status", err)
 		return
 	}
-	writeJSON(w, map[string]int{"transcriptCount": count})
+	writeJSON(w, http.StatusOK, map[string]int{"transcriptCount": count})
 }
 
-// Returns a simple OK. Open
+// Returns a simple OK. Open. Database errors are logged, never sent to the client.
 func (a *App) handleHealthCheck(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context() // Get the request's context
-	w.Header().Set("Content-Type", "application/json")
-
-	// Use PingContext to respect request timeouts/cancellations
-	if err := a.db.PingContext(ctx); err != nil {
-		Http500Errors.Inc()
-		slog.Error("failed to ping database", "err", err)
-		writeError(w, http.StatusInternalServerError, err.Error())
+	if err := a.db.PingContext(r.Context()); err != nil {
+		slog.Error("health check failed: database ping", "err", err)
+		writeError(w, http.StatusServiceUnavailable, "unhealthy")
 		return
 	}
-	w.WriteHeader(http.StatusOK)
-	w.Write([]byte(`{"status":"ok"}`))
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
-// Returns all keys for a channel. Protected by API key.
+// keyList turns key -> expiry into a list ordered by expiry, oldest first.
+func keyList(keys map[string]time.Time) []KeyResponse {
+	resp := make([]KeyResponse, 0, len(keys))
+	for k, v := range keys {
+		resp = append(resp, KeyResponse{Key: k, ExpiresAt: v.UTC().Format(time.RFC3339)})
+	}
+	slices.SortFunc(resp, func(x, y KeyResponse) int { return strings.Compare(x.ExpiresAt, y.ExpiresAt) })
+	return resp
+}
+
+// Returns all active keys for a channel. Protected by API key.
 func (a *App) handleGetMembershipKeys(w http.ResponseWriter, r *http.Request) {
 	channel := r.PathValue("channelName")
 	if channel == "" {
@@ -396,12 +421,7 @@ func (a *App) handleGetMembershipKeys(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "Failed to get keys")
 		return
 	}
-
-	var resp []KeyResponse
-	for k, v := range keys {
-		resp = append(resp, KeyResponse{Key: k, ExpiresAt: v.Format(time.RFC3339)})
-	}
-	writeJSON(w, resp)
+	writeJSON(w, http.StatusOK, keyList(keys))
 }
 
 // Creates a new key for a channel. Protected by API key.
@@ -413,9 +433,7 @@ func (a *App) handleCreateMembershipKey(w http.ResponseWriter, r *http.Request) 
 	}
 
 	// Only allow keys for channels in the config.
-	found := slices.Contains(a.config.Membership, channel)
-	if !found {
-		Http400Errors.Inc()
+	if !slices.Contains(a.config.Membership, channel) {
 		writeError(w, http.StatusBadRequest, "Channel not found in config")
 		return
 	}
@@ -423,14 +441,13 @@ func (a *App) handleCreateMembershipKey(w http.ResponseWriter, r *http.Request) 
 	key, expiry, err := a.CreateMembershipKey(r.Context(), channel)
 	if err != nil {
 		slog.Error("failed to create membership key", "channel", channel, "err", err)
-		Http500Errors.Inc()
 		writeError(w, http.StatusInternalServerError, "Failed to create key")
 		return
 	}
 
-	writeJSON(w, map[string]string{
+	writeJSON(w, http.StatusOK, map[string]string{
 		"key":       key,
-		"expiresAt": expiry.Format(time.RFC3339),
+		"expiresAt": expiry.UTC().Format(time.RFC3339),
 	})
 }
 
@@ -438,14 +455,12 @@ func (a *App) handleCreateMembershipKey(w http.ResponseWriter, r *http.Request) 
 func (a *App) handleDeleteMembershipKeys(w http.ResponseWriter, r *http.Request) {
 	channel := r.PathValue("channelName")
 	if channel == "" {
-		Http400Errors.Inc()
 		writeError(w, http.StatusBadRequest, "Channel name is required")
 		return
 	}
 
 	if err := a.DeleteMembershipKeys(r.Context(), channel); err != nil {
 		slog.Error("failed to delete membership keys", "channel", channel, "err", err)
-		Http500Errors.Inc()
 		writeError(w, http.StatusInternalServerError, "Failed to delete keys")
 		return
 	}
@@ -453,82 +468,55 @@ func (a *App) handleDeleteMembershipKeys(w http.ResponseWriter, r *http.Request)
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// Returns all keys for all channels. Protected by API key.
+// Returns all active keys for all channels. Protected by API key.
 func (a *App) handleGetAllMembershipKeys(w http.ResponseWriter, r *http.Request) {
 	keys, err := a.GetAllMembershipKeys(r.Context())
 	if err != nil {
 		slog.Error("failed to get all membership keys", "err", err)
-		Http500Errors.Inc()
 		writeError(w, http.StatusInternalServerError, "Failed to get all keys")
 		return
 	}
 
-	resp := make(map[string][]KeyResponse)
+	resp := make(map[string][]KeyResponse, len(keys))
 	for channel, kMap := range keys {
-		for k, v := range kMap {
-			resp[channel] = append(resp[channel], KeyResponse{Key: k, ExpiresAt: v.Format(time.RFC3339)})
-		}
+		resp[channel] = keyList(kMap)
 	}
-	writeJSON(w, resp)
+	writeJSON(w, http.StatusOK, resp)
 }
 
-// Verifies if a key is valid for a channel. Open
+// Reports which channel the X-Membership-Key header unlocks and when it expires. Open
 func (a *App) handleVerifyMembershipKey(w http.ResponseWriter, r *http.Request) {
-	startTime := time.Now()
-	ctx := r.Context()
-	key := r.Header.Get("X-Membership-Key")
-	if key == "" {
-		Http400Errors.Inc()
-		http.Error(w, "Missing X-Membership-Key header", http.StatusUnauthorized)
+	if r.Header.Get("X-Membership-Key") == "" {
+		writeError(w, http.StatusUnauthorized, "Missing X-Membership-Key header")
 		return
 	}
 
-	channel, ok := ctx.Value(AuthorizedChannelKey).(string)
-	if !ok {
-		Http400Errors.Inc()
-		http.Error(w, "Invalid or expired key", http.StatusUnauthorized)
+	// membershipMiddleware already checked the key and stored the result.
+	channel, ok := r.Context().Value(AuthorizedChannelKey).(string)
+	expiry, hasExpiry := r.Context().Value(authorizedKeyExpiryKey).(time.Time)
+	if !ok || !hasExpiry {
+		writeError(w, http.StatusUnauthorized, "Invalid or expired key")
 		return
 	}
 
-	// when we get here, we know the key is valid for the channel. Now we just need to grab the expiry time.
-
-	keys, err := a.GetMembershipKeys(ctx, channel)
-	if err != nil {
-		slog.Error("failed to get keys for verified channel", "err", err)
-		Http500Errors.Inc()
-		writeError(w, http.StatusInternalServerError, "Internal Server Error")
-		return
-	}
-
-	expiry, ok := keys[key]
-	if !ok {
-		slog.Error("Key was verified, but GetMembershipKeys return map did not have it", "channel", channel, "key", key, "keys", keys)
-		Http500Errors.Inc()
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
-	}
-
-	RequestsProcessingDuration.Observe(time.Since(startTime).Seconds())
-	VerifyMembershipProcessingDuration.Observe(time.Since(startTime).Seconds())
-	TotalRequests.Inc()
-	VerifyMembershipRequests.Inc()
-	writeJSON(w, map[string]string{
+	writeJSON(w, http.StatusOK, map[string]string{
 		"channel":   channel,
-		"expiresAt": expiry.Format(time.RFC3339),
+		"expiresAt": expiry.UTC().Format(time.RFC3339),
 	})
 }
 
 // --- HTTP Helper Functions ---
 
-func writeJSON(w http.ResponseWriter, data any) {
+// writeJSON sends data as JSON with the given status. Headers must be set
+// before WriteHeader, or they are silently dropped.
+func writeJSON(w http.ResponseWriter, status int, data any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
 	if err := json.NewEncoder(w).Encode(data); err != nil {
 		slog.Error("failed to write JSON response", "err", err)
 	}
 }
 
-func writeError(w http.ResponseWriter, code int, message string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(code)
-	writeJSON(w, map[string]string{"error": message})
+func writeError(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, map[string]string{"error": message})
 }

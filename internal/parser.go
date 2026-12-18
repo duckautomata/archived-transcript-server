@@ -4,49 +4,86 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 )
 
+// srtTimestamp matches the start of an SRT timing line, e.g. "00:00:01,000 --> 00:00:04,000".
+var srtTimestamp = regexp.MustCompile(`^(\d+):(\d{2}):(\d{2})(?:[,.]\d+)?\s*-->`)
+
+// parseSRTStart returns the "hh:mm:ss" start time if line is an SRT timing line.
+func parseSRTStart(line string) (string, bool) {
+	if !strings.Contains(line, "-->") {
+		return "", false
+	}
+	m := srtTimestamp.FindStringSubmatch(line)
+	if m == nil {
+		return "", false
+	}
+	hours, err := strconv.Atoi(m[1])
+	if err != nil {
+		return "", false
+	}
+	return fmt.Sprintf("%02d:%s:%s", hours, m[2], m[3]), true
+}
+
 // Parses raw SRT content into a slice of TranscriptLine.
+//
+// It works line by line rather than splitting on blank lines, so extra blank
+// lines, a missing index line, a byte order mark, or old Mac line endings don't
+// cause cues to be dropped.
 func parseSRTForLines(srtContent string) []TranscriptLine {
-	// Normalize line endings and trim whitespace
+	srtContent = strings.TrimPrefix(srtContent, "\uFEFF")
 	srtContent = strings.ReplaceAll(srtContent, "\r\n", "\n")
-	srtContent = strings.TrimSpace(srtContent)
+	srtContent = strings.ReplaceAll(srtContent, "\r", "\n")
+	rows := strings.Split(srtContent, "\n")
 
-	blocks := strings.Split(srtContent, "\n\n")
-	// Pre-allocate with a reasonable capacity
-	lines := make([]TranscriptLine, 0, len(blocks))
-
-	for _, block := range blocks {
-		parts := strings.SplitN(block, "\n", 3)
-		if len(parts) < 3 {
-			continue // Invalid block
+	lines := make([]TranscriptLine, 0, len(rows)/4)
+	for i := 0; i < len(rows); i++ {
+		start, ok := parseSRTStart(strings.TrimSpace(rows[i]))
+		if !ok {
+			continue // index numbers, blank lines and anything malformed
 		}
 
-		// parts[0] is the index (e.g., "1")
-		// parts[1] is the timestamp (e.g., "00:00:01,000 --> 00:00:04,000")
-		// parts[2] is the text content
-
-		// Get hh:mm:ss from "hh:mm:ss,ms --> ..."
-		if len(parts[1]) < 8 || !strings.Contains(parts[1], "-->") || !unicode.IsDigit(rune(parts[1][0])) {
-			continue // Invalid timestamp line
+		// The cue's text runs until a blank line or the next timing line.
+		var text []string
+		nextIsTimestamp := false
+		for i+1 < len(rows) {
+			next := strings.TrimSpace(rows[i+1])
+			if next == "" {
+				break
+			}
+			if _, ok := parseSRTStart(next); ok {
+				nextIsTimestamp = true
+				break
+			}
+			text = append(text, next)
+			i++
 		}
-		startTime := parts[1][0:8]
+		// With no blank line between cues, the next cue's index number is the last text line.
+		if nextIsTimestamp && len(text) > 0 && isAllDigits(text[len(text)-1]) {
+			text = text[:len(text)-1]
+		}
 
-		// Clean up text: remove newlines within a single block
-		text := strings.ReplaceAll(parts[2], "\n", " ")
-		text = strings.TrimSpace(text)
-
-		if text != "" {
-			lines = append(lines, TranscriptLine{
-				Start: startTime,
-				Text:  text,
-			})
+		if joined := strings.Join(text, " "); joined != "" {
+			lines = append(lines, TranscriptLine{Start: start, Text: joined})
 		}
 	}
 	return lines
 }
+
+func isAllDigits(s string) bool {
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// maxSearchTextLength caps search text, which ends up in compiled patterns and FTS queries.
+const maxSearchTextLength = 500
 
 // Parses query parameters and the authorized channel from the request.
 func parseQueryData(r *http.Request) QueryData {
@@ -68,83 +105,76 @@ func parseQueryData(r *http.Request) QueryData {
 	}
 }
 
-// Dynamically builds the WHERE clause and arg list for filters.
-func buildFilterQuery(qParams *strings.Builder, sqlArgs *[]any, queryData QueryData) {
-	qParams.WriteString(" WHERE 1=1")
+// Builds the filter conditions (joined with AND, without a leading WHERE) and
+// their arguments. The result is never empty: the membership restriction is
+// always included.
+func buildFilterQuery(queryData QueryData) (string, []any) {
+	var conds []string
+	var args []any
 
 	if queryData.Streamer != "" {
-		qParams.WriteString(" AND t.streamer = ?")
-		*sqlArgs = append(*sqlArgs, queryData.Streamer)
+		conds = append(conds, "t.streamer = ?")
+		args = append(args, queryData.Streamer)
 	}
 	if queryData.StreamTitle != "" {
-		qParams.WriteString(" AND t.title LIKE ?")
-		*sqlArgs = append(*sqlArgs, "%"+queryData.StreamTitle+"%")
+		conds = append(conds, "t.title LIKE ?")
+		args = append(args, "%"+queryData.StreamTitle+"%")
 	}
 	if queryData.FromDate != "" {
-		qParams.WriteString(" AND t.date >= ?")
-		*sqlArgs = append(*sqlArgs, queryData.FromDate)
+		conds = append(conds, "t.date >= ?")
+		args = append(args, queryData.FromDate)
 	}
 	if queryData.ToDate != "" {
-		qParams.WriteString(" AND t.date <= ?")
-		*sqlArgs = append(*sqlArgs, queryData.ToDate)
+		conds = append(conds, "t.date <= ?")
+		args = append(args, queryData.ToDate)
 	}
 	if len(queryData.StreamTypes) > 0 {
-		var placeholders strings.Builder
-		for i, st := range queryData.StreamTypes {
-			if i > 0 {
-				placeholders.WriteString(", ")
-			}
-			placeholders.WriteString("?")
-			*sqlArgs = append(*sqlArgs, st) // Append to the pointer
+		placeholders := strings.TrimSuffix(strings.Repeat("?, ", len(queryData.StreamTypes)), ", ")
+		conds = append(conds, "t.stream_type IN ("+placeholders+")")
+		for _, st := range queryData.StreamTypes {
+			args = append(args, st)
 		}
-		fmt.Fprintf(qParams, " AND t.stream_type IN (%s)", placeholders.String())
 	}
 
-	// Enforce Membership restriction
-	// If AuthorizedChannel is set, allow Members streams for that channel.
-	// Otherwise (or for other channels), exclude Members streams.
-	qParams.WriteString(" AND (t.stream_type != 'Members'")
+	conds = append(conds, membershipCondition(queryData.AuthorizedChannel))
 	if queryData.AuthorizedChannel != "" {
-		qParams.WriteString(" OR (t.stream_type = 'Members' AND t.streamer = ?)")
-		*sqlArgs = append(*sqlArgs, queryData.AuthorizedChannel)
+		args = append(args, queryData.AuthorizedChannel)
 	}
-	qParams.WriteString(")")
+
+	return strings.Join(conds, " AND "), args
 }
 
-// Memoizes compiled regexes for performance.
-func (a *App) getRegex(searchText string, matchWholeWord bool) (*regexp.Regexp, error) {
-	key := fmt.Sprintf("%t:%s", matchWholeWord, searchText)
-
-	a.regexCacheMu.Lock()
-	re, ok := a.regexCache[key]
-	a.regexCacheMu.Unlock()
-
-	if ok {
-		return re, nil
+// membershipCondition hides Members streams, except those of the authorized
+// channel. When authorizedChannel is set, the condition takes it as one argument.
+func membershipCondition(authorizedChannel string) string {
+	if authorizedChannel == "" {
+		return "t.stream_type != '" + MembersStreamType + "'"
 	}
+	return "(t.stream_type != '" + MembersStreamType + "' OR t.streamer = ?)"
+}
 
-	cleanSearchText := normalizeText(searchText)
-	reStr := regexp.QuoteMeta(cleanSearchText)
-	if matchWholeWord {
-		reStr = `\b` + reStr + `\b`
+// wholeWordPattern matches cleanSearch as a whole word inside clean (normalized) text.
+func wholeWordPattern(cleanSearch string) string {
+	return `\b` + regexp.QuoteMeta(cleanSearch) + `\b`
+}
+
+// newMatchCounter returns a function that counts how often cleanSearch occurs in
+// a line of clean text. Whole-word counting uses the shared regex cache; a plain
+// substring count doesn't need a regex at all.
+func newMatchCounter(cleanSearch string, matchWholeWord bool) (func(string) int, error) {
+	if !matchWholeWord {
+		return func(text string) int { return strings.Count(text, cleanSearch) }, nil
 	}
-
-	newRe, err := regexp.Compile(reStr)
+	re, err := patternCache.get(wholeWordPattern(cleanSearch))
 	if err != nil {
 		return nil, err
 	}
-
-	a.regexCacheMu.Lock()
-	a.regexCache[key] = newRe
-	a.regexCacheMu.Unlock()
-
-	return newRe, nil
+	return func(text string) int { return len(re.FindAllStringIndex(text, -1)) }, nil
 }
 
-// Formats a search string for FTS5.
+// Formats a search string as an FTS5 phrase query.
 func buildFTSQuery(searchText string) string {
-	cleanText := normalizeText(searchText)
-	return `"` + cleanText + `"`
+	return `"` + normalizeText(searchText) + `"`
 }
 
 // Cleans text for searching.
@@ -161,90 +191,15 @@ func normalizeText(s string) string {
 	return strings.Join(strings.Fields(b.String()), " ")
 }
 
-// Finds the search text in the clean text, maps its word position to the original text,
-// and extracts a snippet with a word buffer.
-func createSnippet(originalText, cleanText, searchText string, wordBuffer int) string {
-	originalWords := strings.Fields(originalText)
-	cleanWords := strings.Fields(cleanText)
-	cleanSearch := normalizeText(searchText)
-	cleanSearchWords := strings.Fields(cleanSearch)
-
-	// Basic safety checks
-	if len(cleanSearchWords) == 0 || len(originalWords) == 0 {
-		return originalText
-	}
-
-	// --- Find Match Index in Clean Text ---
-	cleanMatchWordIndex := -1 // Starting index of the phrase in cleanWords
-	for i := 0; i <= len(cleanWords)-len(cleanSearchWords); i++ {
-		match := true
-		for j := range cleanSearchWords {
-			if i+j >= len(cleanWords) || cleanWords[i+j] != cleanSearchWords[j] {
-				match = false
-				break
-			}
-		}
-		if match {
-			cleanMatchWordIndex = i
-			break
+// canonicalStreamType returns the canonical spelling of streamType, matched
+// case-insensitively, and whether it is a known type. This keeps "members"
+// from being stored as a public stream.
+func canonicalStreamType(streamType string) (string, bool) {
+	streamType = strings.TrimSpace(streamType)
+	for _, known := range streamTypes {
+		if strings.EqualFold(streamType, known) {
+			return known, true
 		}
 	}
-
-	// If no match found (defensive check)
-	if cleanMatchWordIndex == -1 {
-		limit := wordBuffer * 4 // Fallback: return truncated original text
-		if len(originalWords) > limit {
-			return strings.Join(originalWords[:limit], " ") + "___"
-		}
-		return originalText
-	}
-
-	// --- Estimate Index and Length in Original Text ---
-	// Use the clean index as the best guess for the start in originalWords
-	matchStartIndexOriginal := cleanMatchWordIndex
-	// Use the length of the *clean search phrase* as the best guess for match length
-	matchLengthOriginal := len(cleanSearchWords)
-
-	// --- Calculate Ideal Boundaries (Indices for originalWords) ---
-	// Ideal start index: 'wordBuffer' words before the match starts
-	idealStart := matchStartIndexOriginal - wordBuffer
-	// Ideal end index: 'wordBuffer' words after the match ends
-	idealEnd := matchStartIndexOriginal + matchLengthOriginal + wordBuffer // end is the exclusive index
-
-	// --- Clamp Boundaries to Valid Slice Indices ---
-	// startClamped: must be >= 0
-	startClamped := max(0, idealStart)
-	// endClamped: must be <= len(originalWords)
-	endClamped := min(len(originalWords), idealEnd)
-
-	// --- Final Sanity Check for Slice Validity ---
-	// Ensure startClamped is strictly less than endClamped
-	if startClamped >= endClamped {
-		// Attempt to fallback to just the estimated match words
-		startClamped = max(0, matchStartIndexOriginal)
-		endClamped = min(len(originalWords), matchStartIndexOriginal+matchLengthOriginal)
-
-		// If even this is invalid (e.g., zero length match somehow?), return original
-		if startClamped >= endClamped {
-			return originalText
-		}
-	}
-
-	// --- Slice and Join ---
-	snippetWords := originalWords[startClamped:endClamped]
-	snippet := strings.Join(snippetWords, " ")
-
-	// --- Add Ellipsis ---
-	prefix := ""
-	suffix := ""
-	// Add prefix ellipsis if the actual start is later than the ideal start (meaning we trimmed the beginning)
-	if startClamped > 0 { // More precise: check if idealStart was < 0 and startClamped became 0
-		prefix = "___ "
-	}
-	// Add suffix ellipsis if the actual end is earlier than the ideal end (meaning we trimmed the end)
-	if endClamped < len(originalWords) { // More precise: check if idealEnd was > len(originalWords) and endClamped got capped
-		suffix = " ___"
-	}
-
-	return prefix + snippet + suffix
+	return streamType, false
 }

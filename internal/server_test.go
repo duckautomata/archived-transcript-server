@@ -162,7 +162,7 @@ func TestServer_CreateTranscript_Validation(t *testing.T) {
 	}{
 		{
 			name:           "Success",
-			body:           `{"id":"v1", "streamer":"S1", "date":"2023-01-01"}`,
+			body:           `{"id":"v1", "streamer":"S1", "date":"2023-01-01", "streamType":"Stream"}`,
 			expectedStatus: http.StatusCreated,
 		},
 		{
@@ -215,6 +215,21 @@ func TestServer_CreateTranscript_Validation(t *testing.T) {
 			body:           `{"id":"v1", "streamer":"S1", "date":"invalid-date"}`,
 			expectedStatus: http.StatusBadRequest,
 		},
+		{
+			name:           "Missing StreamType",
+			body:           `{"id":"v1", "streamer":"S1", "date":"2023-01-01"}`,
+			expectedStatus: http.StatusBadRequest,
+		},
+		{
+			name:           "Unknown StreamType",
+			body:           `{"id":"v1", "streamer":"S1", "date":"2023-01-01", "streamType":"Short"}`,
+			expectedStatus: http.StatusBadRequest,
+		},
+		{
+			name:           "StreamType in another case is accepted",
+			body:           `{"id":"v1", "streamer":"S1", "date":"2023-01-01", "streamType":"stream"}`,
+			expectedStatus: http.StatusCreated,
+		},
 	}
 
 	for _, tt := range tests {
@@ -243,7 +258,7 @@ func TestServer_GetTranscript_Validation(t *testing.T) {
 	client := ts.Client()
 
 	// Seed a transcript for success case
-	seedBody := `{"id":"v1", "streamer":"S1", "date":"2023-01-01"}`
+	seedBody := `{"id":"v1", "streamer":"S1", "date":"2023-01-01", "streamType":"Stream"}`
 	req, _ := http.NewRequest("POST", ts.URL+"/transcript", strings.NewReader(seedBody))
 	req.Header.Set("X-API-Key", app.config.APIKey)
 	resp, err := client.Do(req)
@@ -302,7 +317,7 @@ func TestServer_GetGraphByID_Validation(t *testing.T) {
 	client := ts.Client()
 
 	// Seed a transcript for success case
-	seedBody := `{"id":"v1", "streamer":"S1", "date":"2023-01-01", "srt":"1\n00:00:01,000 --> 00:00:02,000\nHello world"}`
+	seedBody := `{"id":"v1", "streamer":"S1", "date":"2023-01-01", "streamType":"Stream", "srt":"1\n00:00:01,000 --> 00:00:02,000\nHello world"}`
 	req, _ := http.NewRequest("POST", ts.URL+"/transcript", strings.NewReader(seedBody))
 	req.Header.Set("X-API-Key", app.config.APIKey)
 	resp, err := client.Do(req)
@@ -356,7 +371,7 @@ func TestServer_GetGraphAll_Validation(t *testing.T) {
 	client := ts.Client()
 
 	// Seed a transcript for success case
-	seedBody := `{"id":"v1", "streamer":"S1", "date":"2023-01-01", "srt":"1\n00:00:01,000 --> 00:00:02,000\nHello world"}`
+	seedBody := `{"id":"v1", "streamer":"S1", "date":"2023-01-01", "streamType":"Stream", "srt":"1\n00:00:01,000 --> 00:00:02,000\nHello world"}`
 	req, _ := http.NewRequest("POST", ts.URL+"/transcript", strings.NewReader(seedBody))
 	req.Header.Set("X-API-Key", app.config.APIKey)
 	resp, err := client.Do(req)
@@ -409,7 +424,7 @@ func TestServer_APIKeyMiddleware(t *testing.T) {
 	defer ts.Close()
 	client := ts.Client()
 
-	reqBody := `{"id":"test","streamer":"test","date":"2023-01-01","srt":""}`
+	reqBody := `{"id":"test","streamer":"test","date":"2023-01-01","streamType":"Stream","srt":""}`
 
 	t.Run("Missing API Key", func(t *testing.T) {
 		req, _ := http.NewRequest("POST", ts.URL+"/transcript", strings.NewReader(reqBody))
@@ -461,7 +476,7 @@ func TestServer_HandlePostTranscript_Gzip(t *testing.T) {
 	client := ts.Client()
 
 	// JSON payload
-	body := `{"id":"gzip-id", "streamer":"StreamerGzip", "date":"2023-01-01", "srt":"content"}`
+	body := `{"id":"gzip-id", "streamer":"StreamerGzip", "date":"2023-01-01", "streamType":"Video", "srt":"content"}`
 
 	// Compress payload
 	var buf bytes.Buffer
@@ -507,7 +522,7 @@ func TestServer_HandlePostTranscript_Zstd(t *testing.T) {
 	client := ts.Client()
 
 	// JSON payload
-	body := `{"id":"zstd-id", "streamer":"StreamerZstd", "date":"2023-01-01", "srt":"content"}`
+	body := `{"id":"zstd-id", "streamer":"StreamerZstd", "date":"2023-01-01", "streamType":"Video", "srt":"content"}`
 
 	// Compress payload
 	var buf bytes.Buffer

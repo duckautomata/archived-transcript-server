@@ -3,70 +3,74 @@ package internal
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
+	"io"
 	"log/slog"
-	"regexp"
+	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/mattn/go-sqlite3"
 )
 
-// Registers the SQLite driver with regex support. Called automatically on import.
-func init() {
-	sql.Register("sqlite3_with_regex", &sqlite3.SQLiteDriver{
-		ConnectHook: func(conn *sqlite3.SQLiteConn) error {
-			return conn.RegisterFunc("regexp", func(re, s string) (bool, error) {
-				return regexp.MatchString(re, s)
-			}, true)
-		},
-	})
+// maxContextsPerTranscript caps how many matching lines a search returns per transcript.
+const maxContextsPerTranscript = 20
+
+// sqliteConnector opens SQLite connections for database/sql. The pool opens
+// connections lazily, so every per-connection setting (the PRAGMAs and the
+// regexp() function) is applied in ConnectHook. Running the PRAGMAs once
+// through db.Exec would only configure whichever connection ran them.
+type sqliteConnector struct {
+	dsn    string
+	driver *sqlite3.SQLiteDriver
 }
 
-// Creates the necessary tables and FTS5 virtual table
+func (c *sqliteConnector) Connect(context.Context) (driver.Conn, error) {
+	return c.driver.Open(c.dsn)
+}
+
+func (c *sqliteConnector) Driver() driver.Driver {
+	return c.driver
+}
+
+// Opens the database, creates the tables and FTS5 index if needed, and warms the OS file cache.
 func InitDB(path string, config DatabaseConfig) (*sql.DB, error) {
-	db, err := sql.Open("sqlite3_with_regex", path)
-	if err != nil {
+	config = config.withDefaults()
+	pragmas := config.pragmas()
+
+	db := sql.OpenDB(&sqliteConnector{
+		// _txlock=immediate makes write transactions take the write lock when they
+		// begin. Two writers then queue on busy_timeout instead of one failing with
+		// SQLITE_BUSY when it tries to upgrade a read lock.
+		dsn: path + "?_txlock=immediate",
+		driver: &sqlite3.SQLiteDriver{
+			ConnectHook: func(conn *sqlite3.SQLiteConn) error {
+				if err := conn.RegisterFunc("regexp", sqlRegexp, true); err != nil {
+					return fmt.Errorf("failed to register regexp function: %w", err)
+				}
+				for _, pragma := range pragmas {
+					if _, err := conn.Exec(pragma, nil); err != nil {
+						return fmt.Errorf("failed to set pragma '%s': %w", pragma, err)
+					}
+				}
+				return nil
+			},
+		},
+	})
+
+	// SQLite connections don't go stale, and closing one throws away its page
+	// cache, so keep them open for the life of the process.
+	db.SetMaxOpenConns(config.MaxOpenConns)
+	db.SetMaxIdleConns(config.MaxOpenConns)
+	db.SetConnMaxLifetime(0)
+	db.SetConnMaxIdleTime(0)
+
+	if err := db.Ping(); err != nil {
+		db.Close()
 		return nil, fmt.Errorf("failed to open database: %w", err)
-	}
-
-	// Set defaults if not provided in config
-	if config.JournalMode == "" {
-		config.JournalMode = "WAL"
-	}
-	if config.BusyTimeoutMS == 0 {
-		config.BusyTimeoutMS = 5000
-	}
-	if config.Synchronous == "" {
-		config.Synchronous = "NORMAL"
-	}
-	if config.CacheSizeKB == 0 {
-		config.CacheSizeKB = 200000 // 200MB
-	}
-	if config.TempStore == "" {
-		config.TempStore = "MEMORY"
-	}
-	if config.MmapSizeBytes == 0 {
-		config.MmapSizeBytes = 536870912 // 512MB
-	}
-
-	// Performance optimizations
-	pragmas := []string{
-		fmt.Sprintf("PRAGMA journal_mode=%s;", config.JournalMode),
-		fmt.Sprintf("PRAGMA busy_timeout=%d;", config.BusyTimeoutMS),
-		fmt.Sprintf("PRAGMA synchronous=%s;", config.Synchronous),
-		"PRAGMA foreign_keys=ON;",
-		fmt.Sprintf("PRAGMA cache_size=%d;", -config.CacheSizeKB), // Negate to specify KB
-		fmt.Sprintf("PRAGMA temp_store=%s;", config.TempStore),
-		fmt.Sprintf("PRAGMA mmap_size=%d;", config.MmapSizeBytes),
-	}
-
-	for _, pragma := range pragmas {
-		if _, err := db.Exec(pragma); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("failed to set pragma '%s': %w", pragma, err)
-		}
 	}
 
 	schema := `
@@ -77,7 +81,7 @@ func InitDB(path string, config DatabaseConfig) (*sql.DB, error) {
 		title TEXT,
 		stream_type TEXT
 	);
-	
+
 	CREATE TABLE IF NOT EXISTS transcript_lines (
 		rowid INTEGER PRIMARY KEY,
 		transcript_id TEXT NOT NULL,
@@ -118,41 +122,43 @@ func InitDB(path string, config DatabaseConfig) (*sql.DB, error) {
 	CREATE INDEX IF NOT EXISTS idx_transcripts_date ON transcripts(date);
 	`
 
-	_, err = db.Exec(schema) // Use Exec
-	if err != nil {
+	if _, err := db.Exec(schema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("failed to create database schema: %w", err)
 	}
 
-	// Optimize the database - this runs ANALYZE and other maintenance.
-	// It's recommended to run this periodically or on startup for SQLite.
+	// Refresh query planner statistics. SQLite recommends running this on startup.
 	_, _ = db.Exec("PRAGMA optimize")
 
-	// Connection pool settings
-	db.SetMaxOpenConns(25)
-	db.SetMaxIdleConns(25)
-	db.SetConnMaxLifetime(5 * time.Minute)
-
-	// Warm up the database to populate the cache
-	if config.JournalMode != "MEMORY" {
-		go func() {
-			// Run in background to not block startup, though for small DBs it's fast.
-			// A full table scan forces pages into memory.
-			var count int
-			// Accessing a column (like 'id' or 'text') forces SQLite to read the table pages
-			if err := db.QueryRow("SELECT count(id) FROM transcripts").Scan(&count); err != nil {
-				slog.Warn("failed to warm up transcripts", "err", err)
-			}
-			if err := db.QueryRow("SELECT count(length(text)) FROM transcript_lines").Scan(&count); err != nil {
-				slog.Warn("failed to warm up transcript_lines", "err", err)
-			}
-			if err := db.QueryRow("SELECT count(length(clean_text)) FROM transcript_search").Scan(&count); err != nil {
-				slog.Warn("failed to warm up transcript_search", "err", err)
-			}
-		}()
+	if !isMemoryDB(path) {
+		go warmFileCache(path)
 	}
 
 	return db, nil
+}
+
+// isMemoryDB reports whether path names an in-memory database, which has no file to warm.
+func isMemoryDB(path string) bool {
+	return path == ":memory:" || strings.Contains(path, "mode=memory")
+}
+
+// warmFileCache reads the database file once so its pages are in the OS file
+// cache before the first search. Every connection reads through that cache (and
+// through mmap), so this helps all of them, including the FTS index.
+func warmFileCache(path string) {
+	start := time.Now()
+	f, err := os.Open(path)
+	if err != nil {
+		slog.Warn("failed to open database file for cache warm-up", "path", path, "err", err)
+		return
+	}
+	defer f.Close()
+	n, err := io.Copy(io.Discard, f)
+	if err != nil {
+		slog.Warn("failed to warm database file cache", "path", path, "err", err)
+		return
+	}
+	slog.Info("warmed database file cache", "path", path, "bytes", n, "duration", time.Since(start))
 }
 
 // Inserts a transcript into the database. Overwrites any existing transcript with the same ID.
@@ -210,8 +216,17 @@ func (a *App) insertTranscript(ctx context.Context, data *TranscriptInput) error
 	return tx.Commit()
 }
 
+// canAccess reports whether the request's membership (if any) may see a transcript.
+func canAccess(ctx context.Context, streamer, streamType string) bool {
+	if streamType != MembersStreamType {
+		return true
+	}
+	authorizedChannel, ok := ctx.Value(AuthorizedChannelKey).(string)
+	return ok && authorizedChannel == streamer
+}
+
 // Retrieves a transcript from the database with the given ID.
-// notFound and err are used to differentiate between a 400 and 500 error.
+// notFound and err are used to differentiate between a 404 and 500 error.
 // notFound && err -> 404 | !notFound && err -> 500 | !notFound && !err -> 200
 func (a *App) retrieveTranscript(ctx context.Context, id string) (transcriptOutput TranscriptOutput, notFound bool, err error) {
 	row := a.db.QueryRowContext(ctx,
@@ -226,29 +241,26 @@ func (a *App) retrieveTranscript(ctx context.Context, id string) (transcriptOutp
 		return TranscriptOutput{}, false, fmt.Errorf("failed to retrieve transcript metadata: %w", err)
 	}
 
-	// Check Access
-	authorizedChannel, ok := ctx.Value(AuthorizedChannelKey).(string)
-	if transcriptOutput.StreamType == "Members" && (transcriptOutput.Streamer != authorizedChannel || !ok) {
-		// Trying to access a members transcript with the wrong authorized channel, or an invalid key. Mask as 404
+	// Members transcripts the caller can't see are reported as missing.
+	if !canAccess(ctx, transcriptOutput.Streamer, transcriptOutput.StreamType) {
 		return TranscriptOutput{}, true, fmt.Errorf("transcript with id '%s' not found", id)
 	}
 
-	// Retrieve all lines for the transcript, ordered by time.
-	rows, err := a.db.QueryContext(ctx, "SELECT start_time, text FROM transcript_lines WHERE transcript_id = ? ORDER BY start_time", id) // Use QueryContext
+	// Retrieve all lines for the transcript, ordered by time. rowid breaks ties
+	// between lines that start in the same second, keeping them in upload order.
+	rows, err := a.db.QueryContext(ctx, "SELECT start_time, text FROM transcript_lines WHERE transcript_id = ? ORDER BY start_time, rowid", id)
 	if err != nil {
 		return TranscriptOutput{}, false, fmt.Errorf("failed to query transcript lines: %w", err)
 	}
 	defer rows.Close()
 
 	var lines []TranscriptLine
-	lineId := 0
 	for rows.Next() {
 		var line TranscriptLine
 		if err := rows.Scan(&line.Start, &line.Text); err != nil {
 			return TranscriptOutput{}, false, fmt.Errorf("failed to scan transcript line: %w", err)
 		}
-		line.ID = fmt.Sprintf("%d", lineId)
-		lineId++
+		line.ID = strconv.Itoa(len(lines))
 		lines = append(lines, line)
 	}
 
@@ -261,13 +273,12 @@ func (a *App) retrieveTranscript(ctx context.Context, id string) (transcriptOutp
 }
 
 // Retrieves a stream's metadata from the database with the given ID.
-// notFound and err are used to differentiate between a 400 and 500 error.
+// notFound and err are used to differentiate between a 404 and 500 error.
 // notFound && err -> 404 | !notFound && err -> 500 | !notFound && !err -> 200
 func (a *App) retrieveStreamMetadata(ctx context.Context, id string) (metadataOutput StreamMetadataOutput, notFound bool, err error) {
 	var output StreamMetadataOutput
 
-	// Retrieve transcript metadata
-	row := a.db.QueryRowContext(ctx, // Use QueryRowContext
+	row := a.db.QueryRowContext(ctx,
 		"SELECT id, streamer, date, title, stream_type FROM transcripts WHERE id = ?",
 		id,
 	)
@@ -279,10 +290,8 @@ func (a *App) retrieveStreamMetadata(ctx context.Context, id string) (metadataOu
 		return StreamMetadataOutput{}, false, fmt.Errorf("failed to retrieve stream metadata: %w", err)
 	}
 
-	// Check Access
-	authorizedChannel, ok := ctx.Value(AuthorizedChannelKey).(string)
-	if output.StreamType == "Members" && (output.Streamer != authorizedChannel || !ok) {
-		// Trying to access a members stream with the wrong authorized channel, or an invalid key. Mask as 404
+	// Members streams the caller can't see are reported as missing.
+	if !canAccess(ctx, output.Streamer, output.StreamType) {
 		return StreamMetadataOutput{}, true, fmt.Errorf("stream with id '%s' not found", id)
 	}
 
@@ -313,188 +322,130 @@ func (a *App) retrieveAllStreams(ctx context.Context) ([]StreamMetadataOutput, e
 	return results, nil
 }
 
-// Retrieves a list of screams and a list of contexts that matches the query based on the given query data.
-// Contexts are empty if searchText is empty.
+// Retrieves the streams that match the query. When there is search text, each
+// stream also gets up to maxContextsPerTranscript matching lines, and streams
+// without a matching line are left out.
 func (a *App) queryTranscripts(ctx context.Context, queryData QueryData) (TranscriptSearchOutput, error) {
-	// 1. Grab all the streams that match the query, ignoring searchText. Part 2 will refine the results based on searchText. This is done to avoid searching unnecessary streams.
+	results := make([]*TranscriptSearch, 0)
+	filters, filterArgs := buildFilterQuery(queryData)
 
-	// --- Build Metadata Query ---
-	var qParams strings.Builder
-	var sqlArgs []any
-	buildFilterQuery(&qParams, &sqlArgs, queryData) // Builds WHERE clause for filters
-
-	var query strings.Builder
-	query.WriteString("SELECT t.id, t.streamer, t.date, t.title, t.stream_type FROM transcripts t")
-
-	var ftsQuery string
-	if queryData.SearchText != "" {
-		ftsQuery = buildFTSQuery(queryData.SearchText) // Creates `"clean search text"`
-		query.WriteString(`
-			JOIN transcript_lines tl ON t.id = tl.transcript_id
-			JOIN transcript_search ts ON tl.rowid = ts.rowid
-		`)
-		qParams.WriteString(" AND ts.clean_text MATCH ?")
-		sqlArgs = append(sqlArgs, ftsQuery)
+	if queryData.SearchText == "" {
+		rows, err := a.db.QueryContext(ctx,
+			"SELECT t.id, t.streamer, t.date, t.title, t.stream_type FROM transcripts t WHERE "+filters+" ORDER BY t.date DESC, t.id",
+			filterArgs...)
+		if err != nil {
+			return TranscriptSearchOutput{}, fmt.Errorf("failed to query transcripts metadata: %w", err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			res := &TranscriptSearch{Contexts: []SearchContext{}}
+			if err := rows.Scan(&res.ID, &res.Streamer, &res.Date, &res.Title, &res.StreamType); err != nil {
+				return TranscriptSearchOutput{}, fmt.Errorf("failed to scan metadata row: %w", err)
+			}
+			results = append(results, res)
+		}
+		if err := rows.Err(); err != nil {
+			return TranscriptSearchOutput{}, fmt.Errorf("error iterating metadata rows: %w", err)
+		}
+		return TranscriptSearchOutput{Result: results}, nil
 	}
 
-	query.WriteString(qParams.String())
-	if queryData.SearchText != "" {
-		query.WriteString(" GROUP BY t.id")
+	cleanSearch := normalizeText(queryData.SearchText)
+	if cleanSearch == "" {
+		// Search text that is only punctuation can't match anything.
+		return TranscriptSearchOutput{Result: results}, nil
 	}
-	query.WriteString(" ORDER BY t.date DESC")
 
-	// --- Execute Metadata Query ---
-	rows, err := a.db.QueryContext(ctx, query.String(), sqlArgs...)
+	// One pass over the FTS index finds every matching line and numbers the lines
+	// within each transcript. Only rowids go through the sort; the text is read
+	// afterwards for the few lines kept as contexts, which keeps the sort small
+	// when a common word matches millions of lines.
+	args := []any{buildFTSQuery(cleanSearch)}
+	var wholeWord string
+	if queryData.MatchWholeWord {
+		// The same pattern, run against the same clean text, as the graph endpoints.
+		wholeWord = " AND regexp(?, tl.clean_text)"
+		args = append(args, wholeWordPattern(cleanSearch))
+	}
+	args = append(args, filterArgs...)
+
+	query := `
+		WITH matches AS (
+			SELECT
+				tl.rowid AS line_id,
+				tl.transcript_id,
+				ROW_NUMBER() OVER (PARTITION BY tl.transcript_id ORDER BY tl.start_time, tl.rowid) AS rn
+			FROM transcript_search ts
+			JOIN transcript_lines tl ON tl.rowid = ts.rowid
+			JOIN transcripts t ON t.id = tl.transcript_id
+			WHERE ts.clean_text MATCH ?` + wholeWord + ` AND ` + filters + `
+		)
+		SELECT t.id, t.streamer, t.date, t.title, t.stream_type, l.start_time, l.text
+		FROM matches m
+		JOIN transcript_lines l ON l.rowid = m.line_id
+		JOIN transcripts t ON t.id = m.transcript_id
+		WHERE m.rn <= ` + strconv.Itoa(maxContextsPerTranscript) + `
+		ORDER BY t.date DESC, t.id, m.rn`
+
+	rows, err := a.db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return TranscriptSearchOutput{}, fmt.Errorf("failed to query transcripts metadata: %w", err)
+		return TranscriptSearchOutput{}, fmt.Errorf("failed to execute search query: %w", err)
 	}
+	defer rows.Close()
 
-	resultsList := make([]*TranscriptSearch, 0) // Initialize as empty slice
-	resultsMap := make(map[string]*TranscriptSearch)
-	var idArgs []any
-
+	var current *TranscriptSearch
 	for rows.Next() {
 		var res TranscriptSearch
-		if err := rows.Scan(&res.ID, &res.Streamer, &res.Date, &res.Title, &res.StreamType); err != nil {
-			rows.Close()
-			return TranscriptSearchOutput{}, fmt.Errorf("failed to scan metadata row: %w", err)
+		var line SearchContext
+		if err := rows.Scan(&res.ID, &res.Streamer, &res.Date, &res.Title, &res.StreamType, &line.StartTime, &line.Line); err != nil {
+			return TranscriptSearchOutput{}, fmt.Errorf("failed to scan search row: %w", err)
 		}
-		res.Contexts = []SearchContext{} // Initialize contexts
-
-		resPtr := &res
-		resultsList = append(resultsList, resPtr)
-		resultsMap[res.ID] = resPtr
-		idArgs = append(idArgs, res.ID)
+		// Rows arrive grouped by transcript, so a new ID starts a new result.
+		if current == nil || current.ID != res.ID {
+			res.Contexts = make([]SearchContext, 0, 4)
+			current = &res
+			results = append(results, current)
+		}
+		current.Contexts = append(current.Contexts, line)
 	}
-	rows.Close()
-
-	if len(resultsList) == 0 {
-		return TranscriptSearchOutput{Result: resultsList}, nil
-	}
-
-	// 2. Create a single query to fetch all the contexts for every stream found in part 1.
-	// Also filter out any streams that don't have any contexts.
-
-	if queryData.SearchText != "" {
-		inQuery := strings.Repeat("?,", len(idArgs)-1) + "?"
-
-		// --- Build the context query dynamically ---
-		var contextQuery strings.Builder
-		contextQuery.WriteString(`
-			WITH RankedContexts AS (
-				SELECT
-					tl.transcript_id,
-					tl.start_time,
-					tl.text, -- Only need original text now
-					ROW_NUMBER() OVER(
-						PARTITION BY tl.transcript_id
-						ORDER BY tl.start_time ASC
-					) as rn
-				FROM transcript_lines tl
-				JOIN transcript_search ts ON tl.rowid = ts.rowid
-				WHERE ts.clean_text MATCH ?  -- FTS match on clean text
-				  AND tl.transcript_id IN (%s) -- Match transcript IDs
-		`) // Note: inQuery will be interpolated later
-
-		var wholeWordRegexPattern string
-		if queryData.MatchWholeWord {
-			wholeWordRegexPattern = `(?i)\b` + regexp.QuoteMeta(queryData.SearchText) + `\b`
-			contextQuery.WriteString(" AND regexp(?, tl.text)") // Add regexp check
-		}
-
-		contextQuery.WriteString(`
-			)
-			SELECT transcript_id, start_time, text -- Select only needed columns
-			FROM RankedContexts
-			WHERE rn <= 20
-			ORDER BY transcript_id, start_time;
-		`)
-
-		finalContextQuery := fmt.Sprintf(contextQuery.String(), inQuery)
-
-		// --- Build the arguments ---
-		contextSqlArgs := make([]any, 0, 2+len(idArgs))
-		contextSqlArgs = append(contextSqlArgs, ftsQuery)  // FTS query text
-		contextSqlArgs = append(contextSqlArgs, idArgs...) // Transcript IDs
-		if queryData.MatchWholeWord {
-			contextSqlArgs = append(contextSqlArgs, wholeWordRegexPattern) // Regexp pattern (optional)
-		}
-
-		contextRows, err := a.db.QueryContext(ctx, finalContextQuery, contextSqlArgs...)
-		if err != nil {
-			if strings.Contains(err.Error(), "no such function: regexp") {
-				slog.Error("SQLite regexp function not available.", "err", err)
-			}
-			return TranscriptSearchOutput{}, fmt.Errorf("failed to execute context query: %w", err)
-		}
-		defer contextRows.Close()
-
-		for contextRows.Next() {
-			var transcriptID string
-			var context SearchContext // Use SearchContext directly
-
-			// --- Scan only startTime and the original text (Line) ---
-			if err := contextRows.Scan(&transcriptID, &context.StartTime, &context.Line); err != nil {
-				return TranscriptSearchOutput{}, fmt.Errorf("failed to scan context row: %w", err)
-			}
-
-			// Find the corresponding transcript object
-			if res, ok := resultsMap[transcriptID]; ok {
-				// --- No snippet creation needed ---
-				res.Contexts = append(res.Contexts, context)
-			}
-		}
-		// Check for errors during row iteration
-		if err := contextRows.Err(); err != nil {
-			return TranscriptSearchOutput{}, fmt.Errorf("error iterating context rows: %w", err)
-		}
+	if err := rows.Err(); err != nil {
+		return TranscriptSearchOutput{}, fmt.Errorf("error iterating search rows: %w", err)
 	}
 
-	// If we performed a strict whole word search, remove transcripts
-	// that had metadata matches but no actual whole word context matches.
-	if queryData.MatchWholeWord && queryData.SearchText != "" {
-		filteredResultsList := make([]*TranscriptSearch, 0, len(resultsList)) // Pre-allocate capacity
-		for _, res := range resultsList {
-			// Keep the transcript only if it has contexts
-			if len(res.Contexts) > 0 {
-				filteredResultsList = append(filteredResultsList, res)
-			}
-		}
-		resultsList = filteredResultsList // Replace the original list with the filtered one
-	}
-
-	return TranscriptSearchOutput{Result: resultsList}, nil
+	return TranscriptSearchOutput{Result: results}, nil
 }
 
 // Retrieves a list of points of where the query matches in the transcript for the given ID.
 // x-axis: time "hh:mm:ss" | y-axis: number of matches
 func (a *App) querySingleGraph(ctx context.Context, id string, queryData QueryData) (GraphOutput, error) {
-	searchRe, err := a.getRegex(queryData.SearchText, queryData.MatchWholeWord)
+	cleanSearch := normalizeText(queryData.SearchText)
+	if cleanSearch == "" {
+		return GraphOutput{Result: []GraphDataPoint{}}, nil
+	}
+	counter, err := newMatchCounter(cleanSearch, queryData.MatchWholeWord)
 	if err != nil {
 		return GraphOutput{}, fmt.Errorf("failed to compile regex: %w", err)
 	}
-	ftsQuery := buildFTSQuery(queryData.SearchText)
 
+	// A transcript's lines are inserted in one transaction, so their rowids form
+	// one contiguous range. Bounding the FTS scan to that range lets FTS5 skip
+	// the rest of the index: a common word drops from ~0.4s to a few ms on the
+	// prod data. The transcript_id check keeps the result exact regardless.
 	query := `
 		SELECT tl.start_time, tl.clean_text
-		FROM transcript_lines tl
-		JOIN transcripts t ON tl.transcript_id = t.id
-		JOIN transcript_search ts ON tl.rowid = ts.rowid
-		WHERE tl.transcript_id = ? AND ts.clean_text MATCH ?
-	`
-	args := []any{id, ftsQuery}
-
-	// Add restriction
-	query += " AND (t.stream_type != 'Members'"
+		FROM transcript_search ts
+		JOIN transcript_lines tl ON tl.rowid = ts.rowid
+		JOIN transcripts t ON t.id = tl.transcript_id
+		WHERE ts.clean_text MATCH ?
+		  AND ts.rowid BETWEEN (SELECT min(rowid) FROM transcript_lines WHERE transcript_id = ?)
+		                   AND (SELECT max(rowid) FROM transcript_lines WHERE transcript_id = ?)
+		  AND tl.transcript_id = ? AND ` + membershipCondition(queryData.AuthorizedChannel)
+	args := []any{buildFTSQuery(cleanSearch), id, id, id}
 	if queryData.AuthorizedChannel != "" {
-		query += " OR (t.stream_type = 'Members' AND t.streamer = ?)"
 		args = append(args, queryData.AuthorizedChannel)
 	}
-	query += ")"
 
-	query += " ORDER BY tl.start_time"
-
-	rows, err := a.db.QueryContext(ctx, query, args...) // Use args...
+	rows, err := a.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return GraphOutput{}, fmt.Errorf("failed to query graph data: %w", err)
 	}
@@ -506,85 +457,69 @@ func (a *App) querySingleGraph(ctx context.Context, id string, queryData QueryDa
 		if err := rows.Scan(&startTime, &cleanText); err != nil {
 			return GraphOutput{}, fmt.Errorf("failed to scan graph data row: %w", err)
 		}
-		matches := searchRe.FindAllStringIndex(cleanText, -1)
-		if len(matches) > 0 {
-			timeCounts[startTime] += len(matches)
+		if n := counter(cleanText); n > 0 {
+			timeCounts[startTime] += n
 		}
 	}
-
-	graphData := make([]GraphDataPoint, 0, len(timeCounts))
-	for timestamp, count := range timeCounts {
-		graphData = append(graphData, GraphDataPoint{X: timestamp, Y: count})
+	if err := rows.Err(); err != nil {
+		return GraphOutput{}, fmt.Errorf("error iterating graph rows: %w", err)
 	}
 
-	sort.Slice(graphData, func(i, j int) bool {
-		return graphData[i].X < graphData[j].X
-	})
-
-	return GraphOutput{Result: graphData}, nil
+	return GraphOutput{Result: sortedPoints(timeCounts)}, nil
 }
 
 // Retrieves a list of points of where the query matches in the transcript for all transcripts.
 // x-axis: date "YYYY-MM-DD" | y-axis: number of matches for that day
 func (a *App) queryAllGraphs(ctx context.Context, queryData QueryData) (GraphOutput, error) {
-	// --- Get Regex for counting ---
-	searchRe, err := a.getRegex(queryData.SearchText, queryData.MatchWholeWord)
+	cleanSearch := normalizeText(queryData.SearchText)
+	if cleanSearch == "" {
+		return GraphOutput{Result: []GraphDataPoint{}}, nil
+	}
+	counter, err := newMatchCounter(cleanSearch, queryData.MatchWholeWord)
 	if err != nil {
 		return GraphOutput{}, fmt.Errorf("failed to compile regex: %w", err)
 	}
-	ftsQuery := buildFTSQuery(queryData.SearchText)
 
-	// --- Filter Criteria (same as /transcripts) ---
-	var qParams strings.Builder
-	var sqlArgs []any
-	buildFilterQuery(&qParams, &sqlArgs, queryData)
-
-	// --- Build the main query ---
-	var query strings.Builder
-	query.WriteString(`
+	filters, filterArgs := buildFilterQuery(queryData)
+	query := `
 		SELECT t.date, tl.clean_text
-		FROM transcripts t
-		JOIN transcript_lines tl ON t.id = tl.transcript_id
-		JOIN transcript_search ts ON tl.rowid = ts.rowid
-	`)
+		FROM transcript_search ts
+		JOIN transcript_lines tl ON tl.rowid = ts.rowid
+		JOIN transcripts t ON t.id = tl.transcript_id
+		WHERE ts.clean_text MATCH ? AND ` + filters
+	args := append([]any{buildFTSQuery(cleanSearch)}, filterArgs...)
 
-	// Add the search text filter
-	qParams.WriteString(" AND ts.clean_text MATCH ?")
-	sqlArgs = append(sqlArgs, ftsQuery)
-
-	// Add all other filters (streamer, from, to, etc.)
-	query.WriteString(qParams.String())
-
-	// --- Execute query ---
-	rows, err := a.db.QueryContext(ctx, query.String(), sqlArgs...) // Use QueryContext
+	rows, err := a.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return GraphOutput{}, fmt.Errorf("failed to query graph data: %w", err)
 	}
 	defer rows.Close()
 
-	// --- Aggregate counts by date ---
 	dateCounts := make(map[string]int)
 	for rows.Next() {
 		var date, cleanText string
 		if err := rows.Scan(&date, &cleanText); err != nil {
 			return GraphOutput{}, fmt.Errorf("failed to scan graph data row: %w", err)
 		}
-		// Use the regex (which respects matchWholeWord) to count
-		matches := searchRe.FindAllStringIndex(cleanText, -1)
-		if len(matches) > 0 {
-			dateCounts[date] += len(matches)
+		if n := counter(cleanText); n > 0 {
+			dateCounts[date] += n
 		}
 	}
-
-	// --- Format and return data ---
-	graphData := make([]GraphDataPoint, 0, len(dateCounts))
-	for date, count := range dateCounts {
-		graphData = append(graphData, GraphDataPoint{X: date, Y: count})
+	if err := rows.Err(); err != nil {
+		return GraphOutput{}, fmt.Errorf("error iterating graph rows: %w", err)
 	}
 
-	sort.Slice(graphData, func(i, j int) bool {
-		return graphData[i].X < graphData[j].X
-	})
+	return GraphOutput{Result: sortedPoints(dateCounts)}, nil
+}
 
-	return GraphOutput{Result: graphData}, nil
+// sortedPoints turns x -> count into graph points sorted by x.
+func sortedPoints(counts map[string]int) []GraphDataPoint {
+	points := make([]GraphDataPoint, 0, len(counts))
+	for x, y := range counts {
+		points = append(points, GraphDataPoint{X: x, Y: y})
+	}
+	sort.Slice(points, func(i, j int) bool {
+		return points[i].X < points[j].X
+	})
+	return points
 }
