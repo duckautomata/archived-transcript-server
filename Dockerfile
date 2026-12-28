@@ -3,7 +3,7 @@
 # Dependabot bumps these together.
 
 # 1. Build Stage
-FROM golang:1.27.4-alpine3.24 AS gobuilder
+FROM golang:1.27.5-alpine3.24 AS gobuilder
 WORKDIR /app
 
 # Install build tools (required for CGO on Alpine)
@@ -17,7 +17,7 @@ COPY internal ./internal
 RUN CGO_ENABLED=1 GOOS=linux go build --tags "fts5" -o ./bin/main -ldflags="-w -s" ./cmd/web
 
 # 2. Run Stage
-FROM alpine:3.24
+FROM alpine:3.25
 
 # Install dependencies + curl for healthcheck
 RUN apk add --no-cache ca-certificates tzdata curl
